@@ -1,6 +1,13 @@
-Lbrynet: http://localhost:5579/
+# Lbrynet: http://localhost:5579/
+Lbrynet: http://localhost:5581/
 Debug: 1
-DatabaseConnection: postgres://postgres:postgres@localhost
-InternalAPIs: https://api.lbry.com/
-DatabaseName: lbrytv
-DatabaseOptions: sslmode=disable
+InternalAPIHost: https://api.lbry.com
+
+SentryDSN: "https://9ef75ef77a844d4aa35d834d78266477@sentry.io/1416147"
+
+Database:
+  Connection: postgres://lbrytv:lbrytv@localhost
+  DBName: lbrytv
+  Options: sslmode=disable
+
+IsAccountV1Enabled: 1
