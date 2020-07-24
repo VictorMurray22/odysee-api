@@ -9,6 +9,7 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v2
+        fetch-depth: 0
 
       - name: Set up containers
         run: docker-compose up -d lbrynet postgres postgres-collector
