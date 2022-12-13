@@ -11,22 +11,20 @@ import (
 	"reflect"
 	"strconv"
 
-	"github.com/OdyseeTeam/odysee-api/app/geopublish/metrics"
+	"github.com/OdyseeTeam/odysee-api/app/geopublish/forklift"
 	"github.com/OdyseeTeam/odysee-api/app/proxy"
 	"github.com/OdyseeTeam/odysee-api/app/query"
 	"github.com/OdyseeTeam/odysee-api/app/query/cache"
 	"github.com/OdyseeTeam/odysee-api/app/rpcerrors"
 	"github.com/OdyseeTeam/odysee-api/app/sdkrouter"
-	"github.com/OdyseeTeam/odysee-api/apps/forklift"
 	"github.com/OdyseeTeam/odysee-api/internal/errors"
+	"github.com/OdyseeTeam/odysee-api/internal/metrics"
 	"github.com/OdyseeTeam/odysee-api/internal/monitor"
 	"github.com/OdyseeTeam/odysee-api/models"
-	"github.com/OdyseeTeam/odysee-api/pkg/belt"
-	"github.com/OdyseeTeam/odysee-api/pkg/logging"
-	"github.com/hibiken/asynq"
 
 	"github.com/gorilla/mux"
 	werrors "github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
 	tusd "github.com/tus/tusd/pkg/handler"
 	"github.com/volatiletech/sqlboiler/boil"
 	"github.com/ybbus/jsonrpc"
@@ -69,8 +67,8 @@ type Handler struct {
 
 	options  *HandlerOptions
 	composer *tusd.StoreComposer
+	logger   monitor.ModuleLogger
 	udb      *UploadsDB
-	belt     *belt.Belt
 
 	preparedSDKQueries chan preparedQuery
 }
@@ -81,10 +79,14 @@ type HandlerOptions struct {
 	uploadPath string
 	tusConfig  *tusd.Config
 	db         boil.Executor
-	belt       *belt.Belt
-	redisOpts  asynq.RedisConnOpt
-	logger     logging.KVLogger
+	queue      *forklift.Forklift
 }
+
+// func WithLogger(logger logging.KVLogger) func(options *HandlerOptions) {
+// 	return func(options *HandlerOptions) {
+// 		options.Logger = logger
+// 	}
+// }
 
 // CanHandle checks if http.Request contains POSTed data in an accepted format.
 // Supposed to be used in gorilla mux router MatcherFunc.
@@ -115,15 +117,9 @@ func WithDB(db boil.Executor) func(options *HandlerOptions) {
 	}
 }
 
-func WithRedisOpts(redisOpts asynq.RedisConnOpt) func(options *HandlerOptions) {
+func WithQueue(queue *forklift.Forklift) func(options *HandlerOptions) {
 	return func(options *HandlerOptions) {
-		options.redisOpts = redisOpts
-	}
-}
-
-func WithLogger(logger logging.KVLogger) func(options *HandlerOptions) {
-	return func(options *HandlerOptions) {
-		options.logger = logger
+		options.queue = queue
 	}
 }
 
@@ -139,7 +135,6 @@ func NewHandler(optionFuncs ...func(*HandlerOptions)) (*Handler, error) {
 		// Logger: logging.NoopKVLogger{},
 		uploadPath: "./uploads",
 		tusConfig:  &tusd.Config{},
-		logger:     logging.NoopKVLogger{},
 	}
 	for _, optionFunc := range optionFuncs {
 		optionFunc(options)
@@ -162,18 +157,14 @@ func NewHandler(optionFuncs ...func(*HandlerOptions)) (*Handler, error) {
 	// via X-Forwarded-Proto
 	cfg.RespectForwardedHeaders = true
 
-	udb := UploadsDB{logger: options.logger, db: options.db}
+	h.logger = monitor.NewModuleLogger(module)
+	udb := UploadsDB{logger: h.logger, db: options.db, queue: options.queue}
 	udb.listenToHandler(h)
 	cfg.NotifyCreatedUploads = true
 	cfg.NotifyTerminatedUploads = true
 	cfg.NotifyUploadProgress = true
-	h.udb = &udb
 
-	b, err := belt.New(options.redisOpts, belt.WithLogger(options.logger))
-	if err != nil {
-		return nil, err
-	}
-	h.belt = b
+	h.udb = &udb
 
 	baseHandler, err := tusd.NewUnroutedHandler(*cfg)
 	if err != nil {
@@ -188,35 +179,37 @@ func NewHandler(optionFuncs ...func(*HandlerOptions)) (*Handler, error) {
 
 // Notify checks if the file upload is complete and sends jSON RPC request to lbrynet server.
 func (h Handler) Notify(w http.ResponseWriter, r *http.Request) {
-	l := h.options.logger.With("method_handler", "Notify")
+	log := h.logger.WithFields(
+		logrus.Fields{
+			"method_handler": "Notify",
+		},
+	)
 
 	user, err := h.getUserFromRequest(r)
 	if authErr := proxy.GetAuthError(user, err); authErr != nil {
-		l.Warn("user auth failed", "err", authErr)
-		metrics.Errors.WithLabelValues("auth").Inc()
+		log.WithError(authErr).Error("failed to authorize user")
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindAuth)
 		rpcerrors.Write(w, authErr)
 		return
 	}
-	l = l.With("user_id", user.ID)
+	log = log.WithField("user_id", user.ID)
 
 	if sdkrouter.GetSDKAddress(user) == "" {
-		l.Warn("no sdk assigned")
-		metrics.Errors.WithLabelValues("sdk_address").Inc()
-		rpcerrors.Write(w, errors.Err("user does not have sdk assigned"))
+		log.Errorf("user %d does not have sdk address assigned", user.ID)
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindInternal)
+		rpcerrors.Write(w, errors.Err("user does not have sdk address assigned"))
 		return
 	}
 
 	params := mux.Vars(r)
 	id := params["id"]
 	if id == "" {
-		err := fmt.Errorf("upload id is required")
-		l.Warn("param parse error", "err", err)
-		metrics.Errors.WithLabelValues("missing_param").Inc()
+		err := fmt.Errorf("file id is required")
+		log.Error(err)
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindClient)
 		rpcerrors.Write(w, rpcerrors.NewInvalidParamsError(err))
 		return
 	}
-
-	l = l.With("upload_id", id)
 
 	lock, err := h.lockUpload(id)
 	if err != nil {
@@ -224,8 +217,8 @@ func (h Handler) Notify(w http.ResponseWriter, r *http.Request) {
 			"upload_id": id,
 			"user_id":   strconv.Itoa(user.ID),
 		})
-		l.Warn("failed to acquire file lock", "err", err)
-		metrics.Errors.WithLabelValues("lock").Inc()
+		log.WithError(err).Error("failed to acquire file lock")
+		observeFailure(metrics.GetDuration(r), metrics.PublishLockFailure)
 		rpcerrors.Write(w, err)
 		return
 	}
@@ -233,16 +226,16 @@ func (h Handler) Notify(w http.ResponseWriter, r *http.Request) {
 
 	upload, err := h.composer.Core.GetUpload(r.Context(), id)
 	if err != nil {
-		l.Warn("failed to get upload object", "err", err)
-		metrics.Errors.WithLabelValues("object_load").Inc()
+		log.WithError(err).Error("failed to get upload object")
+		observeFailure(metrics.GetDuration(r), metrics.PublishUploadObjectFailure)
 		rpcerrors.Write(w, err)
 		return
 	}
 
 	info, err := upload.GetInfo(r.Context())
 	if err != nil {
-		l.Warn("failed to get upload info", "err", err)
-		metrics.Errors.WithLabelValues("upload_info").Inc()
+		log.WithError(err).Error("failed to get upload info")
+		observeFailure(metrics.GetDuration(r), metrics.PublishUploadObjectFailure)
 		rpcerrors.Write(w, err)
 		return
 	}
@@ -250,9 +243,9 @@ func (h Handler) Notify(w http.ResponseWriter, r *http.Request) {
 	// NOTE: don't use info.IsFinal as it's not reflect the upload
 	// completion at all
 	if info.Offset != info.Size { // upload is not yet completed
-		err := fmt.Errorf("cannot notify, upload is not finished")
-		l.Warn("unfinished upload notify")
-		metrics.Errors.WithLabelValues("upload_unfinished").Inc()
+		err := fmt.Errorf("upload is still in process")
+		log.WithError(err).Error("upload is still in process")
+		observeFailure(metrics.GetDuration(r), metrics.PublishUploadIncomplete)
 		rpcerrors.Write(w, err)
 		return
 	}
@@ -261,18 +254,18 @@ func (h Handler) Notify(w http.ResponseWriter, r *http.Request) {
 	// start the upload sequence.
 	uploadMD := info.MetaData
 	if len(uploadMD) == 0 {
-		err := fmt.Errorf("missing file metadata")
-		l.Warn("missing file metadata")
-		metrics.Errors.WithLabelValues("bad_input_param").Inc()
+		err := fmt.Errorf("file metadata is required")
+		log.Error(err.Error())
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindClient)
 		w.Write(rpcerrors.ErrorToJSON(err))
 		return
 	}
 
 	origUploadName, ok := uploadMD["filename"]
 	if !ok || origUploadName == "" {
-		err := fmt.Errorf("missing file name")
-		l.Warn("missing file name")
-		metrics.Errors.WithLabelValues("bad_input_param").Inc()
+		err := fmt.Errorf("file name is required")
+		log.Error(err.Error())
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindClient)
 		w.Write(rpcerrors.ErrorToJSON(err))
 		return
 
@@ -280,9 +273,8 @@ func (h Handler) Notify(w http.ResponseWriter, r *http.Request) {
 
 	origUploadPath, ok := info.Storage["Path"]
 	if !ok || origUploadPath == "" { // shouldn't happen but check regardless
-		err := fmt.Errorf("missing file path")
-		l.Error("storage error", "err", err, "info", reflect.ValueOf(info.Storage).MapKeys())
-		metrics.Errors.WithLabelValues("upload_meta").Inc()
+		log.Errorf("file path property not found in storage info: %v", reflect.ValueOf(info.Storage).MapKeys())
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindInternal)
 		rpcerrors.Write(w, err)
 		return
 	}
@@ -293,32 +285,29 @@ func (h Handler) Notify(w http.ResponseWriter, r *http.Request) {
 
 	dstDir := filepath.Join(dir, strconv.Itoa(user.ID), info.ID)
 	if err := os.MkdirAll(dstDir, os.ModePerm); err != nil {
-		l.Error("failed to create directory", "err", err, "path", dstDir)
-		metrics.Errors.WithLabelValues("storage").Inc()
+		log.WithError(err).Errorf("failed to create directory: %s", dstDir)
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindInternal)
 		rpcerrors.Write(w, err)
 		return
 	}
 
 	dstFilepath := filepath.Join(dstDir, origUploadName)
 	if err := os.Rename(origUploadPath, dstFilepath); err != nil {
-		l.Error("failed to rename file", "err", err, "path", dstDir, "dst_path", dstFilepath)
-		metrics.Errors.WithLabelValues("storage").Inc()
+		log.WithError(err).Errorf("failed to rename uploaded file to: %s", dstFilepath)
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindInternal)
 		rpcerrors.Write(w, err)
 		return
 	}
 
 	var rpcReq *jsonrpc.RPCRequest
 	if err := json.NewDecoder(r.Body).Decode(&rpcReq); err != nil {
-		l.Error("bad json input received", "err", err)
-		metrics.Errors.WithLabelValues("bad_input_json").Inc()
+		observeFailure(metrics.GetDuration(r), metrics.FailureKindClientJSON)
 		rpcerrors.Write(w, rpcerrors.NewJSONParseError(err))
 		return
 	}
 
 	rpcparams, ok := rpcReq.Params.(map[string]interface{})
 	if !ok {
-		l.Error("bad parameters received")
-		metrics.Errors.WithLabelValues("bad_input_json").Inc()
 		rpcerrors.Write(w, rpcerrors.NewInvalidParamsError(werrors.New("cannot parse params")))
 		return
 	}
@@ -336,31 +325,16 @@ func (h Handler) Notify(w http.ResponseWriter, r *http.Request) {
 		filepath.Join(dir, info.ID),
 	)
 	if err := os.Remove(infoFile); err != nil {
-		metrics.Errors.WithLabelValues("storage").Inc()
-		l.Error("upload cleanup failed", err, "path", infoFile)
+		log.WithError(err).Error("failed to remove upload info file")
 		monitor.ErrorToSentry(err, map[string]string{"info_file": infoFile})
 	}
 
-	ctx := logging.AddToContext(context.Background(), l)
-	up, err := h.udb.startProcessingUpload(ctx, info.ID, user, dstFilepath)
+	err = h.udb.processUpload(info.ID, user, dstFilepath, rpcReq)
 	if err != nil {
-		l.Error("upload processing failed", "err", err)
+		log.WithError(err).Error("upload processing failed")
 		rpcerrors.Write(w, err)
 		return
 	}
-	err = h.belt.Put(forklift.TaskUpload, forklift.UploadPayload{
-		UploadID: id,
-		Path:     dstFilepath,
-		UserID:   user.ID,
-		Request:  rpcReq,
-	}, 10)
-	if err != nil {
-		h.udb.markUploadFailed(ctx, up, err.Error())
-		l.Error("enqueuing upload failed", "err", err)
-		rpcerrors.Write(w, err)
-		return
-	}
-
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -392,7 +366,7 @@ func (h Handler) Status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pq, err := up.Query().One(h.udb.db)
+	pq, err := up.PublishQuery().One(h.udb.db)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		rpcerrors.Write(w, fmt.Errorf("error getting publish query: %w", err))
@@ -400,11 +374,11 @@ func (h Handler) Status(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch pq.Status {
-	case models.QueryStatusSucceeded:
+	case models.PublishQueryStatusSucceeded:
 		w.WriteHeader(http.StatusOK)
 		w.Write(pq.Response.JSON)
-	case models.QueryStatusFailed:
-		if !pq.Response.IsZero() {
+	case models.PublishQueryStatusFailed:
+		if pq.Response.IsZero() {
 			w.Write(pq.Response.JSON)
 		} else {
 			rpcerrors.Write(w, errors.Err(pq.Error))
@@ -458,4 +432,18 @@ func getCaller(sdkAddress, filename string, userID int, qCache *cache.Cache) *qu
 		return nil, nil
 	}, "")
 	return c
+}
+
+// observeFailure requires metrics.MeasureMiddleware middleware to be present on the request
+func observeFailure(d float64, kind string) {
+	metrics.ProxyE2ECallDurations.WithLabelValues(method).Observe(d)
+	metrics.ProxyE2ECallFailedDurations.WithLabelValues(method, kind).Observe(d)
+	metrics.ProxyE2ECallCounter.WithLabelValues(method).Inc()
+	metrics.ProxyE2ECallFailedCounter.WithLabelValues(method, kind).Inc()
+}
+
+// observeSuccess requires metrics.MeasureMiddleware middleware to be present on the request
+func observeSuccess(d float64) {
+	metrics.ProxyE2ECallDurations.WithLabelValues(method).Observe(d)
+	metrics.ProxyE2ECallCounter.WithLabelValues(method).Inc()
 }
